@@ -36,6 +36,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -172,6 +173,13 @@ enum class wait_mode {
 /// Bounded wait on one socket. Returns 1 when the socket is ready, 0 when the
 /// wait elapsed or was interrupted, and -1 when the wait itself failed.
 int wait_native(native_socket handle, wait_mode mode, std::chrono::milliseconds timeout) noexcept {
+#if !defined(_WIN32)
+  if (handle < 0 || handle >= FD_SETSIZE) {
+    // select cannot represent this descriptor; FD_SET would write past its set.
+    errno = EINVAL;
+    return -1;
+  }
+#endif
   fd_set read_set;
   fd_set write_set;
   fd_set except_set;
@@ -213,7 +221,7 @@ int wait_native(native_socket handle, wait_mode mode, std::chrono::milliseconds 
 bool set_blocking_mode(native_socket handle, bool blocking) noexcept {
 #if defined(_WIN32)
   u_long mode = blocking ? 0ul : 1ul;
-  return ::ioctlsocket(handle, FIONBIO, &mode) == 0;
+  return ::ioctlsocket(handle, static_cast<long>(FIONBIO), &mode) == 0;
 #else
   const int current = ::fcntl(handle, F_GETFL, 0);
   if (current < 0) {
@@ -692,7 +700,13 @@ std::optional<Socket> connect_to(const Endpoint& endpoint, std::chrono::millisec
 // ---------------------------------------------------------------------------
 
 Connection::Connection(Socket socket, TransportConfig config) noexcept
-    : socket_(std::move(socket)), config_(config), inbound_(), stop_(false) {}
+    : socket_(std::move(socket)), config_(config), inbound_(), stop_(false) {
+  // Neither direction may block in the operating system: a peer that does not
+  // read would otherwise hold this thread past every stop request.
+  if (socket_.valid()) {
+    (void)set_blocking_mode(to_native(socket_.native_handle()), false);
+  }
+}
 
 Connection::~Connection() = default;
 
@@ -713,11 +727,13 @@ Connection& Connection::operator=(Connection&& other) noexcept {
 }
 
 void Connection::close() noexcept {
+  std::lock_guard<std::mutex> guard(handle_mutex_);
   socket_.close();
 }
 
 void Connection::request_stop() noexcept {
   stop_.store(true, std::memory_order_release);
+  std::lock_guard<std::mutex> guard(handle_mutex_);
   socket_.shutdown_both();
 }
 
@@ -743,6 +759,7 @@ bool Connection::send(MessageType type, std::uint64_t request_id, std::span<cons
   }
   const native_socket handle = to_native(socket_.native_handle());
   std::size_t offset = 0;
+  auto progress = std::chrono::steady_clock::now();
   while (offset < frame.size()) {
     if (stop_.load(std::memory_order_acquire)) {
       error = "stopped";
@@ -750,33 +767,43 @@ bool Connection::send(MessageType type, std::uint64_t request_id, std::span<cons
     }
     const std::size_t remaining = frame.size() - offset;
     const int chunk = static_cast<int>(std::min(remaining, kSendChunkBytes));
-    const int written =
-        ::send(handle, reinterpret_cast<const char*>(frame.data() + offset), chunk, kSendFlags);
+    const int written = static_cast<int>(
+        ::send(handle, reinterpret_cast<const char*>(frame.data() + offset),
+#if defined(_WIN32)
+               chunk,
+#else
+               static_cast<std::size_t>(chunk),
+#endif
+               kSendFlags));
     if (written > 0) {
       offset += static_cast<std::size_t>(written);
+      progress = std::chrono::steady_clock::now();
       continue;
     }
-    if (written == 0) {
-      error = "send failed: the peer is no longer reading";
-      return false;
-    }
-    const int code = socket_error();
-    if (is_interrupted(code)) {
-      continue;
-    }
-    if (is_would_block(code)) {
-      const int ready = wait_native(handle, wait_mode::writable, config_.poll_interval);
-      if (ready < 0) {
-        error = step_error("select", socket_error());
-        return false;
+    if (written < 0) {
+      const int code = socket_error();
+      if (is_interrupted(code)) {
+        continue;
       }
-      continue;
+      if (is_would_block(code)) {
+        if (std::chrono::steady_clock::now() - progress <= config_.heartbeat_timeout) {
+          if (wait_native(handle, wait_mode::writable, config_.poll_interval) >= 0) {
+            continue;
+          }
+          error = step_error("select", socket_error());
+        } else {
+          error = "send failed: the peer is not reading";
+        }
+      } else {
+        error = stop_.load(std::memory_order_acquire) ? std::string("stopped") : step_error("send", code);
+      }
+    } else {
+      error = "send failed: the peer is no longer reading";
     }
-    if (stop_.load(std::memory_order_acquire)) {
-      error = "stopped";
-      return false;
-    }
-    error = step_error("send", code);
+    // The connection ends here: the peer would read the next frame as the rest
+    // of this one, and one that takes nothing would be waited for again with
+    // every request it has already sent.
+    request_stop();
     return false;
   }
   return true;
@@ -833,8 +860,12 @@ FrameDecodeResult Connection::receive(std::chrono::milliseconds wait, std::strin
       if (ready == 0) {
         continue;
       }
-      const int received = ::recv(handle, reinterpret_cast<char*>(scratch_.data()),
-                                  static_cast<int>(scratch_.size()), 0);
+#if defined(_WIN32)
+      const int wanted = static_cast<int>(scratch_.size());
+#else
+      const std::size_t wanted = scratch_.size();
+#endif
+      const int received = static_cast<int>(::recv(handle, reinterpret_cast<char*>(scratch_.data()), wanted, 0));
       if (received == 0) {
         if (stop_.load(std::memory_order_acquire)) {
           error = "stopped";

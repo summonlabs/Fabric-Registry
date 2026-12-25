@@ -328,6 +328,15 @@ void append_lineage(RegistryState& state, const CanonicalId& id, const LineageEn
   RecordHistory& history = state.history[id];
   history.id = id;
   history.entries.push_back(entry);
+  // A detail names aliases and facts, which may together exceed any one bound.
+  std::string& detail = history.entries.back().detail;
+  std::size_t end = internal_text_bound(state.limits);
+  if (detail.size() > end) {
+    while (end > 0 && (static_cast<unsigned char>(detail[end]) & 0xC0u) == 0x80u) {
+      --end;
+    }
+    detail.resize(end);
+  }
   while (history.entries.size() > state.limits.max_history_entries_per_entity &&
          !history.entries.empty()) {
     history.entries.erase(history.entries.begin());
@@ -616,7 +625,8 @@ bool read_publisher(ByteReader& reader, const RegistryLimits& limits, PublisherR
     error = "publisher declares a null identity";
     return false;
   }
-  if (!reader.text(record.name, limits.max_string_bytes) || !reader.text(record.status_reason, limits.max_string_bytes)) {
+  if (!reader.text(record.name, limits.max_string_bytes) ||
+      !reader.text(record.status_reason, internal_text_bound(limits))) {
     error = "publisher strings are out of bounds";
     return false;
   }
@@ -735,7 +745,7 @@ bool read_lineage(ByteReader& reader, const RegistryLimits& limits, LineageEntry
   entry.epoch = CoordinatorEpoch(epoch);
   entry.publisher = PublisherId::from_bytes(publisher);
   entry.attempt = RegistrationId::from_bytes(attempt);
-  if (!reader.text(entry.detail, limits.max_string_bytes)) {
+  if (!reader.text(entry.detail, internal_text_bound(limits))) {
     error = "lineage detail is out of bounds";
     return false;
   }
@@ -795,7 +805,7 @@ bool read_idempotency(ByteReader& reader, const RegistryLimits& limits, Idempote
     error = "idempotency entry declares a null identity";
     return false;
   }
-  if (!reader.text(entry.message, limits.max_string_bytes)) {
+  if (!reader.text(entry.message, internal_text_bound(limits))) {
     error = "idempotency message is out of bounds";
     return false;
   }
@@ -1018,6 +1028,8 @@ ValidationResult RegistryOptions::validate() const {
 
 namespace {
 
+constexpr std::string_view kLocalPublisherStatus = "embedded local publisher";
+
 /// Binds a fresh incarnation to the embedded local publisher, minting the
 /// publisher identity on first use. The stable publisher identity survives an
 /// epoch advance; only the incarnation changes.
@@ -1047,7 +1059,7 @@ void create_local_publisher(RegistryState& state) {
   publisher.attached_epoch = state.epoch;
   publisher.state = PublisherState::Active;
   publisher.attach_count += 1;
-  publisher.status_reason = "embedded local publisher";
+  publisher.status_reason = kLocalPublisherStatus;
   install_publisher(state, std::move(publisher));
 }
 
@@ -1774,6 +1786,7 @@ Outcome Registry::validate_state(std::string& report) const {
 // ---------------------------------------------------------------------------
 
 Outcome Registry::save(const std::filesystem::path& path, bool flush_to_disk) const {
+  std::lock_guard<std::mutex> writing(impl_->state.save_mutex);
   persistence::DurableState durable;
   {
     std::shared_lock<std::shared_mutex> guard(impl_->state.mutex);
@@ -1838,37 +1851,64 @@ Outcome Registry::load(const std::filesystem::path& path, RecoveryReport& report
                    "durable state may only be loaded into a registry that holds no entity records");
   }
 
-  if (durable.generation > state.generation) {
-    state.generation = durable.generation;
+  // Everything that can refuse the state comes before the first change.
+  const std::optional<CoordinatorEpoch> advanced = std::max(state.epoch, durable.epoch).next();
+  if (!advanced.has_value()) {
+    return Outcome(OutcomeCode::ResourceLimit, "the persisted coordinator epoch space is exhausted");
   }
+  const RegistryGeneration resumed = std::max(state.generation, durable.generation);
+  const std::uint64_t transitions =
+      static_cast<std::uint64_t>(durable.publishers.size()) + static_cast<std::uint64_t>(durable.records.size()) + 1u;
+  if (resumed.value() > UINT64_MAX - transitions) {
+    return Outcome(OutcomeCode::ResourceLimit, "the registry generation space is exhausted during recovery");
+  }
+
   report.format_version = FABRIC_REGISTRY_STATE_FORMAT_VERSION;
   report.stored_generation = durable.generation;
   report.stored_epoch = durable.epoch;
   report.stored_digest = durable.digest;
 
-  const std::optional<CoordinatorEpoch> advanced = durable.epoch.next();
-  if (!advanced.has_value()) {
-    return Outcome(OutcomeCode::ResourceLimit, "the persisted coordinator epoch space is exhausted");
-  }
+  state.generation = resumed;
   state.epoch = *advanced;
   report.new_epoch = state.epoch;
 
-  // Publishers are never restored as live: their incarnations belonged to a
-  // process that no longer exists.
+  // The embedded publisher of the run that wrote the state goes on as the
+  // embedded publisher of this one. Minting another with every restart would
+  // fill the publisher table, and a replay of its attempts would be applied a
+  // second time instead of being recognized.
+  bool adopted = false;
+  if (state.options.create_local_publisher) {
+    for (const PublisherRecord& publisher : durable.publishers) {
+      if (publisher.state == PublisherState::Active && publisher.status_reason == kLocalPublisherStatus &&
+          publisher.name == state.options.local_publisher_name) {
+        state.publishers.erase(state.local_publisher);
+        state.local_publisher = publisher.id;
+        adopted = true;
+        break;
+      }
+    }
+  }
+
   for (PublisherRecord& publisher : durable.publishers) {
-    if (publisher.id == state.local_publisher) {
+    if (publisher.id == state.local_publisher && !adopted) {
       continue;
     }
     const WorkerBootId boot = publisher.current_boot;
     if (!boot.is_null() &&
         std::find(publisher.fenced_boots.begin(), publisher.fenced_boots.end(), boot) == publisher.fenced_boots.end()) {
       publisher.fenced_boots.push_back(boot);
+      while (publisher.fenced_boots.size() > state.limits.max_fenced_boots_per_publisher) {
+        publisher.fenced_boots.erase(publisher.fenced_boots.begin());
+      }
     }
     publisher.current_boot = WorkerBootId{};
     publisher.state = PublisherState::Fenced;
     publisher.status_reason = "coordinator restart: publisher must reattach with a fresh incarnation";
     ++report.publishers_fenced;
     install_publisher(state, std::move(publisher));
+  }
+  if (adopted) {
+    create_local_publisher(state);
   }
   report.publishers_loaded = durable.publishers.size();
 
@@ -1889,6 +1929,9 @@ Outcome Registry::load(const std::filesystem::path& path, RecoveryReport& report
     } else {
       if (holds_current_authority(record.lifecycle)) {
         ++report.records_restored_current;
+      } else if (record.evidence.evidence_class != EvidenceClass::DurableAuthority) {
+        // The process behind this evidence is gone, whatever state the record is in.
+        record.evidence.valid = false;
       }
     }
     ++report.records_loaded;
@@ -1904,6 +1947,12 @@ Outcome Registry::load(const std::filesystem::path& path, RecoveryReport& report
     }
   }
 
+  // The log evicts its oldest entry first, so it is refilled in the order in
+  // which the entries were accepted.
+  std::stable_sort(durable.idempotency.begin(), durable.idempotency.end(),
+                   [](const IdempotencyEntry& left, const IdempotencyEntry& right) {
+                     return left.accepted_at < right.accepted_at;
+                   });
   for (const IdempotencyEntry& entry : durable.idempotency) {
     record_idempotency(state, entry);
   }

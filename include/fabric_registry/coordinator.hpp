@@ -43,6 +43,9 @@ struct CoordinatorOptions {
   FrameLimits frame_limits{};
   TransportConfig transport{};
   RegistryOptions registry{};
+  /// Write durable state at all. When false the state file is only read, at
+  /// start; nothing is written after a mutation, by save_now() or at stop().
+  bool write_state{true};
 
   ValidationResult validate() const;
 };
@@ -74,7 +77,7 @@ public:
   CoordinatorEpoch epoch() const noexcept;
 
   /// Writes the durable state now. Returns TransportFailure when no state path
-  /// is configured.
+  /// is configured or the state may not be written.
   Outcome save_now();
 
   /// Fences every publisher whose heartbeat has expired. Exposed so a test or

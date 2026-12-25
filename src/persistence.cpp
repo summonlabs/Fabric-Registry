@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <system_error>
+#include <unordered_set>
 
 #include "fabric_registry/codec.hpp"
 #include "fabric_registry/digest.hpp"
@@ -80,7 +81,7 @@ Outcome verify_image(std::span<const std::uint8_t> image) {
   }
   const std::span<const std::uint8_t> payload = image.subspan(kHeaderBytes, static_cast<std::size_t>(declared));
   const DigestBytes digest = Sha256::hash(payload.data(), payload.size());
-  if (std::memcmp(digest.data(), image.data() + kHeaderBytes + declared, 8) != 0) {
+  if (std::memcmp(digest.data(), image.data() + kHeaderBytes + declared, kIntegrityBytes) != 0) {
     return Outcome(OutcomeCode::IntegrityFailure, "the written state file failed its integrity digest");
   }
   return Outcome(OutcomeCode::Committed, "state image verified");
@@ -256,34 +257,59 @@ Outcome write_temporary_file(const std::filesystem::path& temporary,
 }
 
 /// Atomically replaces \`path\` with \`temporary\`.
-Outcome replace_file(const std::filesystem::path& path, const std::filesystem::path& temporary) {
+Outcome replace_file(const std::filesystem::path& path,
+                     const std::filesystem::path& temporary,
+                     [[maybe_unused]] bool flush_to_disk) {
 #if defined(_WIN32)
+  // A reader or a scanner that holds the state file for a moment must not cost
+  // a save, so a refusal for that reason is tried again for about two seconds.
+  constexpr int kReplaceAttempts = 100;
+  constexpr DWORD kReplacePauseMs = 20;
   const std::wstring target = path.wstring();
   const std::wstring source = temporary.wstring();
-  std::error_code exists_error;
-  const bool target_exists = std::filesystem::exists(path, exists_error) && !exists_error;
-  if (target_exists) {
-    if (ReplaceFileW(target.c_str(), source.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != 0) {
+  DWORD failure = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < kReplaceAttempts; ++attempt) {
+    if (attempt != 0) {
+      Sleep(kReplacePauseMs);
+    }
+    std::error_code exists_error;
+    if (std::filesystem::exists(path, exists_error) && !exists_error) {
+      if (ReplaceFileW(target.c_str(), source.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != 0) {
+        return Outcome(OutcomeCode::Committed, "authoritative state replaced");
+      }
+      failure = GetLastError();
+      if (failure == ERROR_ACCESS_DENIED || failure == ERROR_SHARING_VIOLATION || failure == ERROR_LOCK_VIOLATION ||
+          failure == ERROR_UNABLE_TO_REMOVE_REPLACED) {
+        continue;
+      }
+    }
+    if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
       return Outcome(OutcomeCode::Committed, "authoritative state replaced");
     }
-    const DWORD replace_error = GetLastError();
-    if (replace_error != ERROR_FILE_NOT_FOUND && replace_error != ERROR_PATH_NOT_FOUND) {
-      return Outcome(OutcomeCode::PersistenceFailure,
-                     "the authoritative state could not be replaced (windows error " +
-                         std::to_string(replace_error) + ")");
+    failure = GetLastError();
+    if (failure != ERROR_ACCESS_DENIED && failure != ERROR_SHARING_VIOLATION && failure != ERROR_LOCK_VIOLATION) {
+      break;
     }
   }
-  if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-    return Outcome(OutcomeCode::PersistenceFailure,
-                   "the authoritative state could not be replaced (windows error " + std::to_string(GetLastError()) +
-                       ")");
-  }
-  return Outcome(OutcomeCode::Committed, "authoritative state replaced");
+  return Outcome(OutcomeCode::PersistenceFailure,
+                 "the authoritative state could not be replaced (windows error " + std::to_string(failure) + ")");
 #else
   std::error_code error;
   std::filesystem::rename(temporary, path, error);
   if (error) {
     return Outcome(OutcomeCode::PersistenceFailure, "the authoritative state could not be replaced: " + error.message());
+  }
+  if (flush_to_disk) {
+    // The new name is durable only once its directory is.
+    const std::string directory = path.has_parent_path() ? path.parent_path().string() : std::string(".");
+    const int descriptor = ::open(directory.c_str(), O_RDONLY);
+    const bool flushed = descriptor >= 0 && ::fsync(descriptor) == 0;
+    if (descriptor >= 0) {
+      ::close(descriptor);
+    }
+    if (!flushed) {
+      return Outcome(OutcomeCode::PersistenceFailure, "the directory of the state file could not be flushed");
+    }
   }
   return Outcome(OutcomeCode::Committed, "authoritative state replaced");
 #endif
@@ -364,7 +390,7 @@ Outcome decode_state(std::span<const std::uint8_t> image, const RegistryLimits& 
   }
   const std::span<const std::uint8_t> payload = image.subspan(kHeaderBytes, static_cast<std::size_t>(declared));
   const DigestBytes integrity = Sha256::hash(payload.data(), payload.size());
-  if (std::memcmp(integrity.data(), image.data() + kHeaderBytes + declared, 8) != 0) {
+  if (std::memcmp(integrity.data(), image.data() + kHeaderBytes + declared, kIntegrityBytes) != 0) {
     return Outcome(OutcomeCode::IntegrityFailure, "the state image failed its integrity digest");
   }
 
@@ -396,7 +422,7 @@ Outcome decode_state(std::span<const std::uint8_t> image, const RegistryLimits& 
     if (!reader.u32(length)) {
       return Outcome(OutcomeCode::PersistenceFailure, "a record length prefix is truncated");
     }
-    if (length > limits.max_record_bytes) {
+    if (length > encoded_record_bound(limits)) {
       return Outcome(OutcomeCode::ResourceLimit, "a record declares a length above the configured record bound");
     }
     if (reader.remaining() < length) {
@@ -408,6 +434,14 @@ Outcome decode_state(std::span<const std::uint8_t> image, const RegistryLimits& 
     if (!decode_record(slice, limits, record, error)) {
       return Outcome(OutcomeCode::IntegrityFailure, "a record in the state payload is invalid")
           .field_step("persistence", "record", std::to_string(i), error);
+    }
+    // The registry searches these in canonical order, so a record in any other
+    // order would not say what it holds.
+    if (!std::is_sorted(record.facts.begin(), record.facts.end()) ||
+        !std::is_sorted(record.aliases.begin(), record.aliases.end()) ||
+        !std::is_sorted(record.metadata.begin(), record.metadata.end())) {
+      return Outcome(OutcomeCode::IntegrityFailure, "a record in the state payload is not in canonical order")
+          .field_step("persistence", "record", std::to_string(i), record.id.to_string());
     }
     state.records.push_back(std::move(record));
     reader.skip(length);
@@ -425,11 +459,24 @@ Outcome decode_state(std::span<const std::uint8_t> image, const RegistryLimits& 
     }
   }
 
+  {
+    std::unordered_set<AliasKey, AliasKeyHash> bound;
+    for (const EntityRecord& record : state.records) {
+      for (const AliasKey& alias : record.aliases) {
+        if (alias_is_unique(alias.alias_namespace) && !bound.insert(alias).second) {
+          return Outcome(OutcomeCode::IntegrityFailure, "the state payload binds one unique alias to two records")
+              .field_step("persistence", "alias", alias.to_string(), "a unique alias names exactly one record");
+        }
+      }
+    }
+  }
+
   std::uint32_t publisher_count = 0;
   if (!reader.u32(publisher_count)) {
     return Outcome(OutcomeCode::PersistenceFailure, "the state payload publisher count is truncated");
   }
-  if (publisher_count > limits.max_publishers) {
+  // The embedded publisher of the registry comes on top of the configured bound.
+  if (publisher_count > limits.max_publishers + 1) {
     return Outcome(OutcomeCode::ResourceLimit, "the state payload declares more publishers than the configured bound");
   }
   state.publishers.reserve(publisher_count);
@@ -566,40 +613,53 @@ Outcome write_state_file(const std::filesystem::path& path,
   }
   const std::filesystem::path temporary = temporary_path_for(path);
   const std::vector<std::uint8_t> image = build_image(state, limits);
-  const Outcome written = write_temporary_file(temporary, image, flush_to_disk);
-  if (!written.committed()) {
-    remove_file_quietly(temporary);
-    return written;
-  }
-
-  // Read the temporary file back and validate the header and integrity digest
-  // before it is allowed to become authoritative.
-  std::vector<std::uint8_t> readback;
-  Outcome read = read_whole_file(temporary, readback);
-  if (read.committed()) {
-    read = verify_image(readback);
-  }
-  if (!read.committed()) {
-    remove_file_quietly(temporary);
-    return Outcome(OutcomeCode::PersistenceFailure, "the freshly written state file did not validate")
-        .field_step("persistence", "readback", read.message, "the authoritative state was left untouched");
-  }
-
-  const Outcome replaced = replace_file(path, temporary);
-  if (!replaced.committed()) {
-    remove_file_quietly(temporary);
+  // An inspection of the same state file may take the temporary file for the
+  // leftover of a dead writer and remove it; it is then written again.
+  constexpr int kWriteAttempts = 3;
+  for (int attempt = 1;; ++attempt) {
+    const Outcome written = write_temporary_file(temporary, image, flush_to_disk);
+    if (!written.committed()) {
+      return written;
+    }
+    std::vector<std::uint8_t> readback;
+    Outcome read = read_whole_file(temporary, readback);
+    if (read.committed()) {
+      read = verify_image(readback);
+    }
+    Outcome replaced = read.committed() ? replace_file(path, temporary, flush_to_disk) : read;
+    if (replaced.committed()) {
+      return Outcome(OutcomeCode::Committed, "durable state written and the authoritative file replaced atomically");
+    }
+    std::error_code error;
+    const bool present = std::filesystem::exists(temporary, error);
+    if (!present && !error && attempt < kWriteAttempts) {
+      continue;
+    }
+    // Without the authoritative file the temporary one is the only copy left.
+    if (std::filesystem::exists(path, error) || !read.committed()) {
+      remove_file_quietly(temporary);
+    }
+    if (!read.committed()) {
+      return Outcome(OutcomeCode::PersistenceFailure, "the freshly written state file did not validate")
+          .field_step("persistence", "readback", read.message, "the authoritative state was left untouched");
+    }
     return replaced;
   }
-  return Outcome(OutcomeCode::Committed, "durable state written and the authoritative file replaced atomically");
 }
 
 Outcome read_state_file(const std::filesystem::path& path, const RegistryLimits& limits, DurableState& out) {
   if (path.empty()) {
     return Outcome(OutcomeCode::PersistenceFailure, "no state path was configured");
   }
-  std::error_code exists_error;
-  if (!std::filesystem::exists(path, exists_error) || exists_error) {
+  std::error_code status_error;
+  const std::filesystem::file_status status = std::filesystem::status(path, status_error);
+  if (status.type() == std::filesystem::file_type::not_found) {
     return Outcome(OutcomeCode::NotFound, "no durable state file exists at the configured path");
+  }
+  if (status_error) {
+    // A state that cannot be reached is not a state that does not exist.
+    return Outcome(OutcomeCode::PersistenceFailure,
+                   "the state file could not be inspected: " + status_error.message());
   }
   // A leftover temporary file can only come from a writer that died before it
   // replaced the authoritative file; the authoritative file is still complete.

@@ -3,6 +3,7 @@
 // Copyright 2026 Summon Software Labs.
 // Licensed under the Apache License, Version 2.0.
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -48,6 +50,14 @@ void print_usage() {
             << "  --no-persist         keep state in memory only; --state is then only read at start\n"
             << "  --quiet              suppress the startup banner\n"
             << "  --help               print this message\n";
+}
+
+/// Reads a whole decimal number. Text that is not one is refused rather than
+/// taken for zero.
+bool parse_number(const std::string& text, long long& out) {
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result result = std::from_chars(text.data(), end, out);
+  return result.ec == std::errc{} && result.ptr == end;
 }
 
 bool parse_options(int argc, char** argv, Options& options, std::string& error) {
@@ -88,9 +98,8 @@ bool parse_options(int argc, char** argv, Options& options, std::string& error) 
       if (!next(value)) {
         return false;
       }
-      options.run_ms = std::strtoll(value.c_str(), nullptr, 10);
-      if (options.run_ms < 0) {
-        error = "--run-ms must not be negative";
+      if (!parse_number(value, options.run_ms) || options.run_ms < 0) {
+        error = "--run-ms must be a number of milliseconds that is not negative";
         return false;
       }
     } else if (argument == "--no-persist") {
@@ -148,6 +157,7 @@ int main(int argc, char** argv) {
   coordinator_options.listen = *endpoint;
   coordinator_options.state_path = options.state_path;
   coordinator_options.persist_on_commit = options.persist && !options.state_path.empty();
+  coordinator_options.write_state = options.persist;
   coordinator_options.server_name = options.server_name;
 
   const fabric_registry::ValidationResult validation = coordinator_options.validate();

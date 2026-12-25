@@ -278,7 +278,7 @@ The exact legal transition table, which the test suite asserts for all 81 pairs:
 
 | From | To |
 | --- | --- |
-| Discovered | Candidate, Current, Conflicted, Rejected |
+| Discovered | Candidate, Conflicted, Rejected |
 | Candidate | Current, Conflicted, Rejected |
 | Current | RevalidationRequired, Superseded, Retired, Conflicted |
 | RevalidationRequired | Current, Superseded, Retired, Conflicted |
@@ -456,13 +456,14 @@ SmartNIC/DPU enumeration. Fabric Registry can *represent* those identity classes
 claim is made that any of that hardware was enumerated, and no such claim is
 made anywhere in this repository.
 
-AddressSanitizer is UNSUPPORTED on this host: the Visual Studio installation has
-no "C++ AddressSanitizer" component, so `cl /fsanitize=address` fails to link
-(`LNK1104 clang_rt.asan_*.lib`). `FABRIC_REGISTRY_SANITIZERS=ON` therefore
-fails at configure time with an explicit message rather than producing a build
-that pretends to be instrumented. The strongest available substitute is used
-instead: MSVC static analysis (`/analyze /analyze:WX-`) plus Debug builds with
-`/RTC1` and `_ITERATOR_DEBUG_LEVEL=2`.
+AddressSanitizer depends on the toolchain. `FABRIC_REGISTRY_SANITIZERS=ON` checks
+that an instrumented program compiles and links; where the runtime is missing,
+such as a Visual Studio installation without the "C++ AddressSanitizer"
+component, it fails at configure time with an explicit message rather than
+producing a build that pretends to be instrumented. With MSVC 19.44 the whole
+suite runs under it without a report. MSVC static analysis
+(`/analyze /analyze:WX-`) and Debug builds with `/RTC1` and
+`_ITERATOR_DEBUG_LEVEL=2` are available independently of it.
 
 ---
 
@@ -517,6 +518,7 @@ to be diagnosed. The suites are:
 | test-property | Seeded state-machine drivers that re-check every invariant after every operation, codec round trips with single-byte mutations, monotonicity, replay properties |
 | test-adversarial | Malformed identities, oversized input, embedded NUL and invalid UTF-8, locally administered MACs, stale authority of every kind, resource bounds, corrupt state, repeated lifecycle stress |
 | test-multiprocess | Real process death, reincarnation, stale incarnation replay, real coordinator death and restart, epoch advance, conservative recovery, crashes during persistence, malformed and abrupt sessions |
+| test-contract | What a merged record may hold, what an observation may change, lapsed authority, states that must load again, answers that are durable, sessions that end late |
 
 ---
 
@@ -660,8 +662,7 @@ driver.
 * Only the local host can be enumerated. Physical switches, RDMA, optical links,
   SmartNIC/DPU management and accelerator correlation are reported as
   UNSUPPORTED, not approximated.
-* AddressSanitizer is unavailable on this host (see section 11). Static analysis
-  and Debug runtime checks are used instead.
+* AddressSanitizer needs a toolchain that provides its runtime (see section 11).
 * Snapshots copy `shared_ptr`s, which is cheap, but the accompanying state
   digest is computed over every record, so taking a snapshot of a very large
   registry is O(n). The measured cost is in section 17.

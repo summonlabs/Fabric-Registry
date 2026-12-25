@@ -189,72 +189,72 @@ bool PublisherClient::heartbeat(std::string& error) {
 }
 
 RemoteOutcome PublisherClient::register_entity(RegisterEntityRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_register_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::RegisterEntity, payload);
 }
 
 RemoteOutcome PublisherClient::update_evidence(UpdateEvidenceRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_update_evidence_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::UpdateEvidence, payload);
 }
 
 RemoteOutcome PublisherClient::attach_alias(AliasMutationRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_alias_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::AttachAlias, payload);
 }
 
 RemoteOutcome PublisherClient::detach_alias(AliasMutationRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_alias_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::DetachAlias, payload);
 }
 
 RemoteOutcome PublisherClient::supersede_entity(SupersedeEntityRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_supersede_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::SupersedeEntity, payload);
 }
 
 RemoteOutcome PublisherClient::retire_entity(RetireEntityRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_retire_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::RetireEntity, payload);
 }
 
 RemoteOutcome PublisherClient::tombstone_entity(TombstoneEntityRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_tombstone_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::TombstoneEntity, payload);
 }
 
 RemoteOutcome PublisherClient::revalidate_entity(RevalidateEntityRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_revalidate_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::RevalidateEntity, payload);
 }
 
 RemoteOutcome PublisherClient::resolve_conflict(ResolveConflictRequest request) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   request.authority = impl_->claim;
   const std::vector<std::uint8_t> payload = encode_resolve_conflict_request(request);
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   return impl_->perform(MessageType::ResolveConflict, payload);
 }
 
 bool PublisherClient::reconcile_observation(ReconcileObservationRequest request, ReconcileResult& out,
                                             std::string& error) {
-  request.authority = impl_->claim;
   std::lock_guard<std::mutex> guard(impl_->mutex);
+  request.authority = impl_->claim;
   Frame response;
   const std::uint64_t request_id = impl_->take_request_id();
   if (!impl_->exchange(MessageType::ReconcileObservation, request_id, encode_reconcile_request(request), response,
@@ -350,13 +350,11 @@ Outcome PublisherClient::detach() {
   Outcome outcome(OutcomeCode::Committed, "the publisher detached");
   if (impl_->exchange(MessageType::DetachPublisher, request_id,
                       encode_detach_request(impl_->claim, FenceReason::ExplicitDetach), response, error)) {
-    if (response.type == MessageType::OperationAck) {
-      decode_outcome(response.payload, outcome, error);
-    } else if (response.type == MessageType::Error) {
-      ErrorPayload payload;
-      if (decode_error(response.payload, payload, error)) {
-        outcome = Outcome(payload.code, payload.message);
-      }
+    ErrorPayload payload;
+    if (response.type == MessageType::Error && decode_error(response.payload, payload, error)) {
+      outcome = Outcome(payload.code, payload.message);
+    } else if (response.type != MessageType::OperationAck || !decode_outcome(response.payload, outcome, error)) {
+      outcome = Outcome(OutcomeCode::ProtocolViolation, "the server did not confirm the detach: " + error);
     }
   } else {
     outcome = Outcome(OutcomeCode::TransportFailure, "the detach request could not be delivered: " + error);
@@ -369,6 +367,11 @@ Outcome PublisherClient::detach() {
 void PublisherClient::close() noexcept {
   if (!impl_) {
     return;
+  }
+  // A request that waits for its answer holds the mutex, so it is told to give
+  // up first; waiting for it here would wait for the coordinator.
+  if (impl_->connection) {
+    impl_->connection->request_stop();
   }
   std::lock_guard<std::mutex> guard(impl_->mutex);
   if (impl_->connection) {

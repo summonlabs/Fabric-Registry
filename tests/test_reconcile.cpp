@@ -30,9 +30,6 @@ using namespace fabric_registry;
 /// whose identity was derived under it resolves as an exact canonical match.
 constexpr const char* kReconcileNamespace = "fabric-registry/reconcile";
 
-/// Enumeration bound used by the "list everything" assertions.
-constexpr std::size_t kEnumerateAll = 1'000'000;
-
 IdBytes bytes_with(std::uint8_t tag, std::uint8_t salt) {
   IdBytes bytes{};
   bytes[0] = tag;

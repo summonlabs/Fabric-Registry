@@ -26,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "fabric_registry/version.hpp"
@@ -94,6 +95,10 @@ struct Coordinator::Impl {
   mutable std::mutex sessions_mutex;
   std::vector<std::shared_ptr<Session>> sessions;
   std::mutex persist_mutex;
+  /// The last durable write failed: what is in force is not on disk yet.
+  /// Guarded by persist_mutex.
+  bool unsaved{false};
+  std::mutex stop_mutex;
   std::atomic<std::uint64_t> fenced_publishers{0};
   std::atomic<std::uint64_t> request_counter{0};
   std::atomic<std::uint64_t> persist_failures{0};
@@ -104,9 +109,35 @@ struct Coordinator::Impl {
 
   // ----- outbound helpers (never called while holding sessions_mutex) -----
 
-  void send_outcome(const std::shared_ptr<Connection>& connection, std::uint64_t request_id, const Outcome& outcome) {
+  /// Answers a request. An answer that does not fit into a frame is replaced by
+  /// an error: a client that hears nothing would wait for ever.
+  void reply(const std::shared_ptr<Connection>& connection, MessageType type, std::uint64_t request_id,
+             const std::vector<std::uint8_t>& payload) {
+    if (payload.size() > options.transport.max_payload_bytes) {
+      send_error(connection, request_id, OutcomeCode::ResourceLimit, "the answer exceeds the frame bound");
+      return;
+    }
     std::string error;
-    connection->send(MessageType::OperationAck, request_id, encode_outcome(outcome), error);
+    connection->send(type, request_id, payload, error);
+  }
+
+  void send_outcome(const std::shared_ptr<Connection>& connection, std::uint64_t request_id, Outcome outcome) {
+    bound_related(outcome.related);
+    std::vector<std::uint8_t> payload = encode_outcome(outcome);
+    if (payload.size() > options.transport.max_payload_bytes) {
+      // The decision reaches the client even where its explanation does not fit.
+      outcome.steps.clear();
+      outcome.related.clear();
+      payload = encode_outcome(outcome);
+    }
+    reply(connection, MessageType::OperationAck, request_id, payload);
+  }
+
+  /// The protocol carries at most this many identities in one list.
+  static void bound_related(std::vector<CanonicalId>& ids) {
+    if (ids.size() > hard_limits::kMaxBatchSize) {
+      ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(hard_limits::kMaxBatchSize), ids.end());
+    }
   }
 
   void send_error(const std::shared_ptr<Connection>& connection, std::uint64_t request_id, OutcomeCode code,
@@ -118,26 +149,46 @@ struct Coordinator::Impl {
     connection->send(MessageType::Error, request_id, encode_error(payload), error);
   }
 
-  void persist_if_needed(const Outcome& outcome) {
-    if (!options.persist_on_commit || options.state_path.empty() || !outcome.committed()) {
-      return;
+  /// Makes a committed outcome durable before anyone hears about it. A client
+  /// that is told "committed" must find the change again after a crash.
+  Outcome settled(Outcome outcome) {
+    if (!options.persist_on_commit || !options.write_state || options.state_path.empty()) {
+      return outcome;
     }
-    // Serialised because two sessions may commit concurrently and the state file
-    // has exactly one authoritative writer.
+    // The registry captures its state under its own lock and never calls back
+    // into the coordinator, so holding this one across the write is safe.
     std::lock_guard<std::mutex> guard(persist_mutex);
-    const Outcome saved = registry.save(options.state_path);
-    if (!saved.committed()) {
-      // A failed durable write is reported, never swallowed: the commit is
-      // already visible in memory and an operator must know the durable copy
-      // lagged behind.
-      ++persist_failures;
-      std::fprintf(stderr, "fabric-registry-coordinator: durable state was not written: %s: %s\n",
-                   std::string(to_string(saved.code)).c_str(), saved.message.c_str());
-      std::fflush(stderr);
+    const bool replay_of_unsaved = unsaved && outcome.code == OutcomeCode::Idempotent;
+    if (!outcome.committed() && !replay_of_unsaved) {
+      return outcome;
     }
+    const Outcome saved = registry.save(options.state_path);
+    unsaved = !saved.committed();
+    if (!unsaved) {
+      return outcome;
+    }
+    ++persist_failures;
+    std::fprintf(stderr, "fabric-registry-coordinator: durable state was not written: %s: %s\n",
+                 std::string(to_string(saved.code)).c_str(), saved.message.c_str());
+    std::fflush(stderr);
+    outcome.code = OutcomeCode::PersistenceFailure;
+    outcome.message = "the change is in force but is not durable; repeat the attempt: " + saved.message;
+    return outcome;
   }
 
-  // ----- frame handling -----
+  /// Fences the incarnation a session attached. A publisher that has come back
+  /// through another session holds a newer one, which stays untouched.
+  Outcome release_authority(const PublisherId& publisher, const WorkerBootId& boot, FenceReason reason) {
+    AuthorityClaim claim;
+    claim.publisher = publisher;
+    claim.worker_boot = boot;
+    claim.epoch = registry.epoch();
+    const Outcome outcome = registry.detach_publisher(claim, reason);
+    if (outcome.committed()) {
+      ++fenced_publishers;
+    }
+    return outcome;
+  }
 
   void handle_frame(const std::shared_ptr<Session>& session, const Frame& frame) {
     const std::shared_ptr<Connection>& connection = session->connection;
@@ -161,7 +212,7 @@ struct Coordinator::Impl {
         if (!response.accepted) {
           response.reason = "protocol version mismatch: server speaks " + std::to_string(response.protocol_version);
         }
-        connection->send(MessageType::HelloAck, request_id, encode_hello_response(response), error);
+        reply(connection, MessageType::HelloAck, request_id, encode_hello_response(response));
         return;
       }
       case MessageType::AttachPublisher: {
@@ -175,15 +226,15 @@ struct Coordinator::Impl {
           send_error(connection, request_id, OutcomeCode::ProtocolViolation, error);
           return;
         }
-        const PublisherAttachResult result = registry.attach_publisher(request);
+        PublisherAttachResult result = registry.attach_publisher(request);
         if (result.outcome.committed()) {
           session->publisher = result.publisher;
           session->boot = result.worker_boot;
           session->name = request.name;
           session->has_authority.store(true, std::memory_order_release);
         }
-        connection->send(MessageType::AttachPublisherAck, request_id, encode_attach_response(result), error);
-        persist_if_needed(result.outcome);
+        result.outcome = settled(std::move(result.outcome));
+        reply(connection, MessageType::AttachPublisherAck, request_id, encode_attach_response(result));
         return;
       }
       case MessageType::DetachPublisher: {
@@ -196,10 +247,11 @@ struct Coordinator::Impl {
         const Outcome outcome = registry.detach_publisher(claim, reason);
         if (outcome.committed()) {
           ++fenced_publishers;
-          session->has_authority.store(false, std::memory_order_release);
+          if (claim.publisher == session->publisher && claim.worker_boot == session->boot) {
+            session->has_authority.store(false, std::memory_order_release);
+          }
         }
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::RegisterEntity: {
@@ -209,8 +261,7 @@ struct Coordinator::Impl {
           return;
         }
         const Outcome outcome = registry.register_entity(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::UpdateEvidence: {
@@ -220,8 +271,7 @@ struct Coordinator::Impl {
           return;
         }
         const Outcome outcome = registry.update_evidence(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::AttachAlias:
@@ -233,8 +283,7 @@ struct Coordinator::Impl {
         }
         const Outcome outcome = frame.type == MessageType::AttachAlias ? registry.attach_alias(request)
                                                                        : registry.detach_alias(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::SupersedeEntity: {
@@ -244,8 +293,7 @@ struct Coordinator::Impl {
           return;
         }
         const Outcome outcome = registry.supersede_entity(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::RetireEntity: {
@@ -255,8 +303,7 @@ struct Coordinator::Impl {
           return;
         }
         const Outcome outcome = registry.retire_entity(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::TombstoneEntity: {
@@ -266,8 +313,7 @@ struct Coordinator::Impl {
           return;
         }
         const Outcome outcome = registry.tombstone_entity(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::RevalidateEntity: {
@@ -277,8 +323,7 @@ struct Coordinator::Impl {
           return;
         }
         const Outcome outcome = registry.revalidate_entity(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::ResolveConflict: {
@@ -288,8 +333,7 @@ struct Coordinator::Impl {
           return;
         }
         const Outcome outcome = registry.resolve_conflict(request);
-        send_outcome(connection, request_id, outcome);
-        persist_if_needed(outcome);
+        send_outcome(connection, request_id, settled(outcome));
         return;
       }
       case MessageType::ReconcileObservation: {
@@ -298,13 +342,15 @@ struct Coordinator::Impl {
           send_error(connection, request_id, OutcomeCode::ProtocolViolation, error);
           return;
         }
-        const ReconcileResult result = registry.reconcile_observation(request);
+        ReconcileResult result = registry.reconcile_observation(request);
+        bound_related(result.outcome.related);
+        bound_related(result.detail.candidates);
         ByteWriter writer(256);
         const std::vector<std::uint8_t> outcome_bytes = encode_outcome(result.outcome);
         const std::vector<std::uint8_t> detail_bytes = encode_reconcile_detail(result.detail);
         writer.blob(outcome_bytes);
         writer.blob(detail_bytes);
-        connection->send(MessageType::ReconcileAck, request_id, writer.bytes(), error);
+        reply(connection, MessageType::ReconcileAck, request_id, writer.bytes());
         return;
       }
       case MessageType::LookupEntity: {
@@ -315,7 +361,7 @@ struct Coordinator::Impl {
         }
         std::shared_ptr<const EntityRecord> record;
         const Outcome outcome = registry.lookup(request.target, record);
-        connection->send(MessageType::LookupAck, request_id, encode_lookup_response(outcome, record), error);
+        reply(connection, MessageType::LookupAck, request_id, encode_lookup_response(outcome, record));
         return;
       }
       case MessageType::SnapshotRequest: {
@@ -327,20 +373,20 @@ struct Coordinator::Impl {
         summary.digest = current.digest();
         summary.record_count = current.size();
         summary.alias_count = current.alias_count();
-        connection->send(MessageType::SnapshotAck, request_id, encode_snapshot_summary(summary), error);
+        reply(connection, MessageType::SnapshotAck, request_id, encode_snapshot_summary(summary));
         return;
       }
       case MessageType::StatsRequest: {
         StatsPayload payload_out;
         payload_out.stats = registry.stats();
-        connection->send(MessageType::StatsAck, request_id, encode_stats(payload_out), error);
+        reply(connection, MessageType::StatsAck, request_id, encode_stats(payload_out));
         return;
       }
       case MessageType::Heartbeat: {
         const CoordinatorEpoch epoch = registry.epoch();
         ByteWriter writer(16);
         writer.u64(epoch.value());
-        connection->send(MessageType::HeartbeatAck, request_id, writer.bytes(), error);
+        reply(connection, MessageType::HeartbeatAck, request_id, writer.bytes());
         return;
       }
       case MessageType::Shutdown: {
@@ -393,45 +439,46 @@ struct Coordinator::Impl {
     } catch (...) {
       // A session thread must never let an exception escape.
     }
-    if (session->has_authority.load(std::memory_order_acquire)) {
-      std::size_t demoted = 0;
-      const Outcome outcome = registry.fence_publisher(session->publisher, FenceReason::SessionLost,
-                                                      demoted);
-      if (outcome.committed()) {
-        ++fenced_publishers;
-      }
-      session->has_authority.store(false, std::memory_order_release);
-      persist_if_needed(outcome);
+    if (session->has_authority.exchange(false, std::memory_order_acq_rel)) {
+      (void)settled(release_authority(session->publisher, session->boot, FenceReason::SessionLost));
     }
     session->connection->close();
     session->finished.store(true, std::memory_order_release);
   }
 
   void run_acceptor() {
-    try {
-      while (!stop.load(std::memory_order_acquire)) {
+    while (!stop.load(std::memory_order_acquire)) {
+      std::shared_ptr<Session> session;
+      try {
         std::string error;
         std::optional<Socket> socket = listener->accept(options.transport.poll_interval, stop, error);
         if (!socket.has_value()) {
+          if (!error.empty()) {
+            // A failure is reported at once, so it is not asked for again at once.
+            std::this_thread::sleep_for(options.transport.poll_interval);
+          }
           continue;
         }
-        std::shared_ptr<Session> session = std::make_shared<Session>();
+        session = std::make_shared<Session>();
         session->connection = std::make_shared<Connection>(std::move(*socket), options.transport);
-        bool accepted = false;
         {
+          // The thread is stored before the reaper can see the session: one that
+          // ends at once would otherwise be dropped while its thread still runs.
           std::lock_guard<std::mutex> guard(sessions_mutex);
           if (sessions.size() < options.max_sessions) {
+            sessions.reserve(sessions.size() + 1);
+            session->thread = std::thread([this, session]() { run_session(session); });
             sessions.push_back(session);
-            accepted = true;
+            continue;
           }
         }
-        if (!accepted) {
+        session->connection->close();
+      } catch (...) {
+        // One connection that cannot be served must not end the service.
+        if (session != nullptr && session->connection != nullptr) {
           session->connection->close();
-          continue;
         }
-        session->thread = std::thread([this, session]() { run_session(session); });
       }
-    } catch (...) {
     }
   }
 
@@ -462,8 +509,15 @@ struct Coordinator::Impl {
   }
 
   void stop_internal() {
+    // A second caller waits for the first: when stop returns, everything has ended.
+    std::lock_guard<std::mutex> stopping(stop_mutex);
     if (stop.exchange(true, std::memory_order_acq_rel)) {
       return;
+    }
+    // The acceptor still uses the listener, so it ends before the listener does.
+    // It returns within one poll interval.
+    if (acceptor.joinable()) {
+      acceptor.join();
     }
     if (listener) {
       listener->close();
@@ -473,9 +527,6 @@ struct Coordinator::Impl {
       for (const std::shared_ptr<Session>& session : sessions) {
         session->connection->request_stop();
       }
-    }
-    if (acceptor.joinable()) {
-      acceptor.join();
     }
     if (reaper.joinable()) {
       reaper.join();
@@ -490,13 +541,11 @@ struct Coordinator::Impl {
         session->thread.join();
       }
       if (session->has_authority.exchange(false, std::memory_order_acq_rel)) {
-        std::size_t demoted = 0;
-        registry.fence_publisher(session->publisher, FenceReason::SessionLost, demoted);
-        ++fenced_publishers;
+        (void)release_authority(session->publisher, session->boot, FenceReason::SessionLost);
       }
     }
     remaining.clear();
-    if (!options.state_path.empty()) {
+    if (!options.state_path.empty() && options.write_state) {
       const Outcome saved = registry.save(options.state_path);
       if (!saved.committed()) {
         ++persist_failures;
@@ -529,27 +578,34 @@ std::unique_ptr<Coordinator> Coordinator::start(const CoordinatorOptions& option
     return nullptr;
   }
   Impl& impl = *coordinator->impl_;
+  bool recovered = false;
   if (!options.state_path.empty()) {
-    std::error_code exists_error;
-    const bool present = std::filesystem::exists(options.state_path, exists_error) && !exists_error;
-    if (present) {
-      const Outcome loaded = impl.registry.load(options.state_path, impl.recovery);
-      if (!loaded.committed()) {
-        error = std::string("durable state could not be recovered: ") + std::string(to_string(loaded.code)) + ": " +
-                loaded.message;
-        return nullptr;
-      }
-    } else {
+    const Outcome loaded = impl.registry.load(options.state_path, impl.recovery);
+    if (loaded.committed()) {
+      recovered = true;
+    } else if (loaded.code == OutcomeCode::NotFound) {
       impl.recovery.detail = "no durable state file existed; the registry started empty";
+    } else {
+      // A state that is corrupt or cannot be read is not an empty one: starting
+      // empty would overwrite it with the first commit.
+      error = std::string("durable state could not be recovered: ") + std::string(to_string(loaded.code)) + ": " +
+              loaded.message;
+      return nullptr;
     }
   } else {
     impl.recovery.detail = "no durable state path was configured; the registry started empty";
   }
+
   std::optional<TcpListener> listener = TcpListener::bind(options.listen, error);
   if (!listener.has_value()) {
     return nullptr;
   }
   impl.listener = std::make_unique<TcpListener>(std::move(*listener));
+  if (recovered) {
+    // The new epoch is on disk before any client learns it. A crash before the
+    // first commit would otherwise hand out the same epoch a second time.
+    (void)impl.settled(Outcome(OutcomeCode::Committed, "the coordinator epoch advanced"));
+  }
   impl.acceptor = std::thread([&impl]() { impl.run_acceptor(); });
   impl.reaper = std::thread([&impl]() { impl.run_reaper(); });
   error.clear();
@@ -581,7 +637,7 @@ std::size_t Coordinator::active_sessions() const noexcept { return impl_->active
 CoordinatorEpoch Coordinator::epoch() const noexcept { return impl_->registry.epoch(); }
 
 Outcome Coordinator::save_now() {
-  if (impl_->options.state_path.empty()) {
+  if (impl_->options.state_path.empty() || !impl_->options.write_state) {
     return Outcome(OutcomeCode::TransportFailure, "the coordinator has no durable state path configured");
   }
   return impl_->registry.save(impl_->options.state_path);
@@ -591,7 +647,7 @@ Outcome Coordinator::reap_expired_publishers() {
   Impl& impl = *impl_;
   const std::int64_t threshold =
       std::chrono::duration_cast<std::chrono::nanoseconds>(impl.options.transport.heartbeat_timeout).count();
-  std::vector<PublisherId> expired;
+  std::vector<std::pair<PublisherId, WorkerBootId>> expired;
   {
     std::lock_guard<std::mutex> guard(impl.sessions_mutex);
     for (const std::shared_ptr<Impl::Session>& session : impl.sessions) {
@@ -602,7 +658,7 @@ Outcome Coordinator::reap_expired_publishers() {
         continue;
       }
       if (now_ticks() - session->last_activity.load(std::memory_order_relaxed) > threshold) {
-        expired.push_back(session->publisher);
+        expired.emplace_back(session->publisher, session->boot);
       }
     }
   }
@@ -610,15 +666,13 @@ Outcome Coordinator::reap_expired_publishers() {
     return Outcome(OutcomeCode::NotFound, "no publisher has exceeded the heartbeat timeout");
   }
   Outcome outcome(OutcomeCode::Committed, "expired publishers were fenced");
-  for (const PublisherId& publisher : expired) {
-    std::size_t demoted = 0;
-    const Outcome fenced = impl.registry.fence_publisher(publisher, FenceReason::HeartbeatExpired, demoted);
+  for (const auto& [publisher, boot] : expired) {
+    const Outcome fenced = impl.release_authority(publisher, boot, FenceReason::HeartbeatExpired);
     if (fenced.committed()) {
-      ++impl.fenced_publishers;
       outcome.steps.push_back(ExplanationStep{"reap", "publisher", publisher.to_string(),
                                               "the publisher exceeded the heartbeat timeout and was fenced"});
     }
-    impl.persist_if_needed(fenced);
+    (void)impl.settled(fenced);
   }
   return outcome;
 }

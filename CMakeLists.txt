@@ -214,7 +214,10 @@ set_target_properties(fabric_registry PROPERTIES
 if(BUILD_SHARED_LIBS)
   # Symbols are hidden unless they carry FABRIC_REGISTRY_API, so the shared
   # library exports exactly its public surface.
-  set_target_properties(fabric_registry PROPERTIES CXX_VISIBILITY_PRESET hidden)
+  # MSVC has no such default; there every symbol of the library is exported.
+  set_target_properties(fabric_registry PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    WINDOWS_EXPORT_ALL_SYMBOLS ON)
   target_compile_definitions(fabric_registry PRIVATE FABRIC_REGISTRY_BUILD_SHARED)
   target_compile_definitions(fabric_registry INTERFACE FABRIC_REGISTRY_USE_SHARED)
 endif()
@@ -225,6 +228,10 @@ target_include_directories(fabric_registry
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 target_compile_features(fabric_registry PUBLIC cxx_std_20)
+
+# Every consumer of the static library links the thread library it uses.
+find_package(Threads REQUIRED)
+target_link_libraries(fabric_registry PUBLIC Threads::Threads)
 
 if(WIN32)
   # Winsock plus the system APIs the Windows discovery translation unit uses.
@@ -308,6 +315,11 @@ if(BUILD_TESTING AND FABRIC_REGISTRY_BUILD_TESTS)
 
     # The multi-process test drives the real tools, so the tools must exist
     # before any test runs.
+    if(WIN32 AND test_stem STREQUAL "test_multiprocess")
+      # It writes malformed frames to a socket itself; a shared fabric_registry
+      # does not pass its own socket library on.
+      target_link_libraries(${test_target} PRIVATE ws2_32)
+    endif()
     if(TARGET fabric-registry-coordinator AND TARGET fabric-registry-publisher)
       add_dependencies(${test_target} fabric-registry-coordinator fabric-registry-publisher)
     endif()

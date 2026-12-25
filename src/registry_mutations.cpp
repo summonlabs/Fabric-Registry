@@ -302,6 +302,13 @@ Outcome prepare_text(std::string_view value, const char* field, std::size_t max_
   return Outcome(OutcomeCode::Committed, "text accepted");
 }
 
+/// Checks the reason a caller gives for an administrative step. It is stored on
+/// the record, so it obeys the same rules as every other stored text.
+Outcome prepare_reason(const RegistryState& state, const std::string& reason) {
+  std::string ignored;
+  return prepare_text(reason, "reason", state.limits.max_string_bytes, ignored);
+}
+
 OutcomeCode outcome_for_alias_issue(AliasIssue issue) {
   switch (issue) {
     case AliasIssue::UnknownNamespace:
@@ -452,6 +459,8 @@ struct Resolution {
   std::vector<IdentityFact> conflicting_facts;
   std::vector<AliasKey> conflicting_aliases;
   std::string detail;
+  /// The derived identity belongs to a record with another fingerprint.
+  bool collision{false};
 };
 
 bool fact_present(const std::vector<IdentityFact>& facts, const IdentityFact& probe) {
@@ -526,6 +535,14 @@ Resolution resolve_identity(const RegistryState& state, const PreparedRecord& pr
       resolution.detail = "the canonical identity exists but the observation contradicts its stored facts";
       return resolution;
     }
+    if (!prepared.explicit_id && !strong_facts_are_comparable(prepared.facts, *record) &&
+        record->fingerprint != compute_identity_fingerprint(prepared.entity_class, prepared.derivation_namespace,
+                                                            prepared.facts)) {
+      resolution.match = MatchClass::Conflicting;
+      resolution.collision = true;
+      resolution.detail = "the derived canonical identity already names a record with a different fingerprint";
+      return resolution;
+    }
     resolution.match = MatchClass::ExactCanonical;
     resolution.target = record;
     resolution.detail = "the canonical identity exists and the observation agrees with it";
@@ -564,6 +581,11 @@ Resolution resolve_identity(const RegistryState& state, const PreparedRecord& pr
       continue;
     }
     if (strong_facts_are_comparable(prepared.facts, *record)) {
+      if (record->entity_class != prepared.entity_class) {
+        // One piece of hardware is not two kinds of entity.
+        contradicting.push_back(id);
+        continue;
+      }
       hardware_matches.push_back(id);
     }
   }
@@ -672,6 +694,69 @@ std::vector<AliasKey> aliases_bound_elsewhere(const RegistryState& state,
   return conflicts;
 }
 
+/// The live record other than `self` that carries this hardware identity.
+RecordPtr live_holder_of(const RegistryState& state, const StableHardwareIdentity& hardware, const CanonicalId& self) {
+  if (hardware.is_null()) {
+    return nullptr;
+  }
+  const auto entry = state.hardware_index.find(hardware);
+  if (entry == state.hardware_index.end()) {
+    return nullptr;
+  }
+  for (const CanonicalId& id : entry->second) {
+    const RecordPtr& other = state.records.find(id)->second;
+    if (id == self || other->lifecycle == Lifecycle::Retired || other->lifecycle == Lifecycle::Tombstoned ||
+        other->lifecycle == Lifecycle::Superseded) {
+      continue;
+    }
+    return other;
+  }
+  return nullptr;
+}
+
+/// Refuses a revision that grew past the bounds of a record. A request obeys
+/// them on its own; what it is merged into counts as well, because a state
+/// that holds more could not be loaded again.
+Outcome check_record_bounds(const RegistryState& state, const EntityRecord& next) {
+  if (next.facts.size() > state.limits.max_facts_per_entity) {
+    return Outcome(OutcomeCode::ResourceLimit, "the record would hold more facts than the configured bound")
+        .with_record(next.id);
+  }
+  std::size_t content = next.friendly_name.size() + next.derivation_namespace.size() + 64;
+  for (const IdentityFact& fact : next.facts) {
+    content += fact.value.size() + fact.scope.size() + 8;
+  }
+  for (const AliasKey& alias : next.aliases) {
+    content += alias.value.size() + alias.scope.size() + 8;
+  }
+  for (const MetadataEntry& entry : next.metadata) {
+    content += entry.key.size() + entry.value.size() + 8;
+  }
+  if (content > state.limits.max_record_bytes) {
+    return Outcome(OutcomeCode::ResourceLimit, "the resulting record would exceed the configured record bound")
+        .with_record(next.id)
+        .field_step("validate", "record-size", std::to_string(content),
+                    "the bound is " + std::to_string(state.limits.max_record_bytes));
+  }
+  return Outcome(OutcomeCode::Committed, "the record keeps its bounds");
+}
+
+/// Refuses facts that disagree with what the record they extend already says.
+Outcome check_extension(const EntityRecord& record, const std::vector<IdentityFact>& additions) {
+  const std::vector<IdentityFact> conflicts = contradictions(record, additions);
+  if (conflicts.empty()) {
+    return Outcome(OutcomeCode::Committed, "the facts extend the record");
+  }
+  Outcome outcome(OutcomeCode::IdentityConflict, "the supplied facts contradict the record they would extend");
+  outcome.match = MatchClass::Conflicting;
+  outcome.with_record(record.id).with_generation(record.record_generation);
+  for (const IdentityFact& fact : conflicts) {
+    outcome.steps.push_back(ExplanationStep{"conflict", render_fact(fact), fact.value,
+                                            "the stored record disagrees with this value"});
+  }
+  return outcome;
+}
+
 /// The registry generation install_record is about to assign.
 RegistryGeneration predicted_next_generation(const RegistryState& state) {
   const std::optional<RegistryGeneration> next = state.generation.next();
@@ -683,12 +768,9 @@ void fill_evidence(EvidenceState& evidence,
                    const Provenance& provenance,
                    const RegistryState& state,
                    const AuthorityClaim& claim,
-                   std::optional<EvidenceGeneration> previous) {
-  EvidenceGeneration generation = EvidenceGeneration::first();
-  if (previous.has_value()) {
-    generation = previous->next().value_or(*previous);
-  }
-  evidence.generation = generation;
+                   EvidenceGeneration previous) {
+  // Zero, the generation of a record without evidence, is followed by the first.
+  evidence.generation = previous.next().value_or(previous);
   evidence.evidence_class = evidence_class;
   evidence.provenance = provenance;
   evidence.epoch = state.epoch;
@@ -895,6 +977,11 @@ Outcome Registry::register_entity(const RegisterEntityRequest& request) {
       return Outcome(OutcomeCode::NotFound, "the identity named by force-existing does not exist")
           .with_record(*request.resolve_to);
     }
+    if (entry->second->entity_class != prepared.entity_class) {
+      return Outcome(OutcomeCode::IdentityConflict,
+                     "the observation describes another entity class than the record it was explicitly attached to")
+          .with_record(entry->second->id);
+    }
     const std::vector<IdentityFact> conflicts = contradictions(*entry->second, prepared.facts);
     if (!conflicts.empty()) {
       Outcome outcome(OutcomeCode::IdentityConflict,
@@ -911,6 +998,14 @@ Outcome Registry::register_entity(const RegisterEntityRequest& request) {
     resolution.target = entry->second;
     resolution.candidates = {entry->second->id};
     resolution.detail = "the caller explicitly attached the observation to an existing record";
+  }
+
+  if (resolution.collision) {
+    Outcome outcome(OutcomeCode::DuplicateIdentity, resolution.detail);
+    outcome.match = MatchClass::Conflicting;
+    outcome.with_record(prepared.canonical_id);
+    outcome.request_digest = prepared.digest;
+    return outcome;
   }
 
   if (request.resolution == ReconcileResolution::ForceNew &&
@@ -956,7 +1051,7 @@ Outcome Registry::register_entity(const RegisterEntityRequest& request) {
   }
 
   if (resolution.match == MatchClass::Conflicting) {
-    if (!request.record_conflict) {
+    if (!request.record_conflict || request.admission == AdmissionMode::AllowObservation) {
       Outcome outcome = outcome_for_match(resolution, prepared);
       outcome.code = OutcomeCode::IdentityConflict;
       outcome.message = "the observation contradicts an existing record; no state was changed";
@@ -979,6 +1074,10 @@ Outcome Registry::register_entity(const RegisterEntityRequest& request) {
     const Outcome gate = lifecycle_gate(*existing);
     if (!gate.committed()) {
       return gate;
+    }
+    const Outcome generation = generation_gate(*existing, request.expected_generation);
+    if (!generation.committed()) {
+      return generation;
     }
     EntityRecord next = *existing;
     if (!lifecycle_transition_allowed(next.lifecycle, Lifecycle::Conflicted)) {
@@ -1026,62 +1125,92 @@ Outcome Registry::register_entity(const RegisterEntityRequest& request) {
       return outcome;
     }
 
+    if (request.admission == AdmissionMode::AllowObservation) {
+      // An observation can confirm a record but never changes it.
+      Outcome outcome(OutcomeCode::Idempotent, "the record already exists; an observation leaves it untouched");
+      outcome.match = resolution.match;
+      outcome.with_record(existing->id);
+      outcome.with_generation(existing->record_generation);
+      outcome.request_digest = prepared.digest;
+      outcome.epoch = state.epoch;
+      outcome.state_generation = state.generation;
+      return outcome;
+    }
+
     EntityRecord next = *existing;
-    const bool observation_only = request.admission == AdmissionMode::AllowObservation;
-    if (!observation_only) {
-      const Lifecycle from = next.lifecycle;
-      if (request.admission == AdmissionMode::AllowCandidate && from == Lifecycle::Discovered) {
-        if (!lifecycle_transition_allowed(from, Lifecycle::Candidate)) {
-          return Outcome(OutcomeCode::IllegalTransition, "the observation cannot be promoted to a candidate")
-              .with_record(next.id);
-        }
-        next.lifecycle = Lifecycle::Candidate;
-        next.status_reason.clear();
-      } else if (request.admission == AdmissionMode::RequireCurrent && from != Lifecycle::Current) {
-        if (!lifecycle_transition_allowed(from, Lifecycle::Current)) {
-          return Outcome(OutcomeCode::IllegalTransition,
-                         "the record cannot be promoted to current from its present lifecycle")
-              .with_record(next.id)
-              .field_step("lifecycle", "lifecycle", std::string(to_string(from)),
-                          "no legal transition to current exists from this state");
-        }
-        next.lifecycle = Lifecycle::Current;
-        next.status_reason.clear();
-      }
-      if (!request.friendly_name.empty()) {
-        next.friendly_name = prepared.friendly_name;
-      }
-      if (request.scope.fabric.has_value()) {
-        next.fabric = request.scope.fabric;
-      }
-      if (request.scope.site.has_value()) {
-        next.site = request.scope.site;
-      }
-      if (request.scope.control_domain.has_value()) {
-        next.control_domain = request.scope.control_domain;
-      }
-      if (request.scope.parent_device.has_value()) {
-        next.parent_device = request.scope.parent_device;
-      }
-      merge_facts(next.facts, prepared.facts);
-      next.hardware_identity = hardware_identity_or_null(next.facts);
-      if (!merge_metadata(next, prepared.metadata, state.limits)) {
-        return Outcome(OutcomeCode::ResourceLimit, "the record would hold more metadata than the configured bound")
+    const Lifecycle from = next.lifecycle;
+    if (request.admission == AdmissionMode::AllowCandidate && from == Lifecycle::Discovered) {
+      if (!lifecycle_transition_allowed(from, Lifecycle::Candidate)) {
+        return Outcome(OutcomeCode::IllegalTransition, "the observation cannot be promoted to a candidate")
             .with_record(next.id);
       }
-      const std::optional<EvidenceGeneration> previous_evidence =
-          next.evidence.generation.is_zero() ? std::nullopt : std::optional<EvidenceGeneration>(next.evidence.generation);
-      fill_evidence(next.evidence, prepared.evidence_class, prepared.provenance, state, request.authority,
-                    previous_evidence);
-      next.evidence_generation = next.evidence.generation;
+      next.lifecycle = Lifecycle::Candidate;
+      next.status_reason.clear();
+    } else if (request.admission == AdmissionMode::RequireCurrent && from != Lifecycle::Current) {
+      if (!lifecycle_transition_allowed(from, Lifecycle::Current)) {
+        return Outcome(OutcomeCode::IllegalTransition,
+                       "the record cannot be promoted to current from its present lifecycle")
+            .with_record(next.id)
+            .field_step("lifecycle", "lifecycle", std::string(to_string(from)),
+                        "no legal transition to current exists from this state");
+      }
+      next.lifecycle = Lifecycle::Current;
+      next.status_reason.clear();
     }
+    if (!request.friendly_name.empty()) {
+      next.friendly_name = prepared.friendly_name;
+    }
+    if (request.scope.fabric.has_value()) {
+      next.fabric = request.scope.fabric;
+    }
+    if (request.scope.site.has_value()) {
+      next.site = request.scope.site;
+    }
+    if (request.scope.control_domain.has_value()) {
+      next.control_domain = request.scope.control_domain;
+    }
+    if (request.scope.parent_device.has_value()) {
+      next.parent_device = request.scope.parent_device;
+    }
+    merge_facts(next.facts, prepared.facts);
+    next.hardware_identity = hardware_identity_or_null(next.facts);
+    if (!merge_metadata(next, prepared.metadata, state.limits)) {
+      return Outcome(OutcomeCode::ResourceLimit, "the record would hold more metadata than the configured bound")
+          .with_record(next.id);
+    }
+    fill_evidence(next.evidence, prepared.evidence_class, prepared.provenance, state, request.authority,
+                  next.evidence.generation);
+    next.evidence_generation = next.evidence.generation;
+
     merge_aliases(next.aliases, prepared.aliases);
     if (next.aliases.size() > state.limits.max_aliases_per_entity) {
       return Outcome(OutcomeCode::ResourceLimit, "the record would hold more aliases than the configured bound")
           .with_record(next.id);
     }
+    std::size_t added = 0;
+    for (const AliasKey& alias : prepared.aliases) {
+      if (alias_is_unique(alias.alias_namespace) && state.alias_index.find(alias) == state.alias_index.end()) {
+        ++added;
+      }
+    }
+    if (added != 0 && state.alias_index.size() + added > state.limits.max_alias_entries) {
+      return Outcome(OutcomeCode::ResourceLimit, "the registry holds the maximum number of aliases");
+    }
+    const Outcome bounds = check_record_bounds(state, next);
+    if (!bounds.committed()) {
+      return bounds;
+    }
+    if (const RecordPtr holder = live_holder_of(state, next.hardware_identity, next.id); holder != nullptr) {
+      Outcome outcome(OutcomeCode::DuplicateIdentity,
+                      "the resulting fact set would give two live records the same stable hardware identity");
+      outcome.match = MatchClass::Conflicting;
+      outcome.with_record(holder->id);
+      outcome.with_generation(holder->record_generation);
+      outcome.request_digest = prepared.digest;
+      return outcome;
+    }
     CommitContext context;
-    context.reason = observation_only ? ReasonCode::EvidenceUpdate : ReasonCode::Registration;
+    context.reason = ReasonCode::Registration;
     context.attempt = request.attempt;
     context.publisher = request.authority.publisher;
     context.boot = request.authority.worker_boot;
@@ -1168,7 +1297,7 @@ Outcome Registry::register_entity(const RegisterEntityRequest& request) {
   next.facts = prepared.facts;
   next.aliases = prepared.aliases;
   next.metadata = prepared.metadata;
-  fill_evidence(next.evidence, prepared.evidence_class, prepared.provenance, state, request.authority, std::nullopt);
+  fill_evidence(next.evidence, prepared.evidence_class, prepared.provenance, state, request.authority, EvidenceGeneration{});
   next.evidence_generation = next.evidence.generation;
   next.created_by = request.authority.publisher;
   next.created_boot = request.authority.worker_boot;
@@ -1345,11 +1474,22 @@ Outcome Registry::update_evidence(const UpdateEvidenceRequest& request) {
     return check;
   }
 
+  if (request.merge_facts) {
+    check = check_extension(*target, facts);
+    if (!check.committed()) {
+      check.request_digest = digest;
+      return check;
+    }
+  }
   EntityRecord next = *target;
   if (request.merge_facts) {
     merge_facts(next.facts, facts);
   } else {
     next.facts = facts;
+  }
+  check = check_record_bounds(state, next);
+  if (!check.committed()) {
+    return check;
   }
   const StableHardwareIdentity hardware = hardware_identity_or_null(next.facts);
   if (!hardware.is_null()) {
@@ -1373,9 +1513,7 @@ Outcome Registry::update_evidence(const UpdateEvidenceRequest& request) {
     }
   }
   next.hardware_identity = hardware;
-  const std::optional<EvidenceGeneration> previous_evidence =
-      next.evidence.generation.is_zero() ? std::nullopt : std::optional<EvidenceGeneration>(next.evidence.generation);
-  fill_evidence(next.evidence, request.evidence_class, provenance, state, request.authority, previous_evidence);
+  fill_evidence(next.evidence, request.evidence_class, provenance, state, request.authority, next.evidence.generation);
   next.evidence_generation = next.evidence.generation;
 
   CommitContext context;
@@ -1468,6 +1606,10 @@ Outcome Registry::attach_alias(const AliasMutationRequest& request) {
   EntityRecord next = *target;
   next.aliases.push_back(key);
   std::sort(next.aliases.begin(), next.aliases.end());
+  check = check_record_bounds(state, next);
+  if (!check.committed()) {
+    return check;
+  }
   CommitContext context;
   context.reason = ReasonCode::AliasAttach;
   context.attempt = request.attempt;
@@ -1522,7 +1664,19 @@ Outcome Registry::detach_alias(const AliasMutationRequest& request) {
   if (!check.committed()) {
     return check;
   }
-  const auto position = std::find(target->aliases.begin(), target->aliases.end(), key);
+  auto position = std::find(target->aliases.begin(), target->aliases.end(), key);
+  if (position == target->aliases.end()) {
+    // The alias keeps the scope it was attached under when the record moves to
+    // another fabric, site or parent. It is released by its name if that is
+    // unmistakable.
+    const auto same_name = [&key](const AliasKey& held) {
+      return held.alias_namespace == key.alias_namespace && held.value == key.value;
+    };
+    if (std::count_if(target->aliases.begin(), target->aliases.end(), same_name) == 1) {
+      position = std::find_if(target->aliases.begin(), target->aliases.end(), same_name);
+      key = *position;
+    }
+  }
   if (position == target->aliases.end()) {
     Outcome outcome(OutcomeCode::NotFound, "the record does not hold this alias; nothing was changed");
     outcome.with_record(target->id);
@@ -1561,6 +1715,10 @@ Outcome Registry::supersede_entity(const SupersedeEntityRequest& request) {
   if (!check.committed()) {
     return check;
   }
+  check = prepare_reason(state, request.reason);
+  if (!check.committed()) {
+    return check;
+  }
   std::unique_lock<std::shared_mutex> guard(state.mutex);
   const Outcome authority = check_authority(state, request.authority, request.attempt);
   if (!authority.committed()) {
@@ -1579,6 +1737,11 @@ Outcome Registry::supersede_entity(const SupersedeEntityRequest& request) {
     return check;
   }
   if (target->lifecycle == Lifecycle::Superseded) {
+    if (request.successor != target->superseded_by) {
+      return Outcome(OutcomeCode::Superseded, "the record was already superseded in favour of another successor")
+          .with_record(target->id)
+          .with_generation(target->record_generation);
+    }
     Outcome outcome(OutcomeCode::Idempotent, "the record is already superseded");
     outcome.with_record(target->id);
     outcome.with_generation(target->record_generation);
@@ -1618,7 +1781,8 @@ Outcome Registry::supersede_entity(const SupersedeEntityRequest& request) {
     if (!check.committed()) {
       return check;
     }
-    if (successor->lifecycle == Lifecycle::Tombstoned || successor->lifecycle == Lifecycle::Rejected) {
+    if (successor->lifecycle == Lifecycle::Tombstoned || successor->lifecycle == Lifecycle::Rejected ||
+        successor->lifecycle == Lifecycle::Retired || successor->lifecycle == Lifecycle::Superseded) {
       return Outcome(OutcomeCode::IllegalTransition, "the named successor cannot receive authority")
           .with_record(successor->id);
     }
@@ -1653,6 +1817,10 @@ Outcome Registry::supersede_entity(const SupersedeEntityRequest& request) {
     }
     std::sort(replacement.aliases.begin(), replacement.aliases.end());
     replacement.supersedes = target->id;
+    check = check_record_bounds(state, replacement);
+    if (!check.committed()) {
+      return check;
+    }
     CommitContext successor_context;
     successor_context.reason = ReasonCode::Supersede;
     successor_context.attempt = request.attempt;
@@ -1707,6 +1875,10 @@ Outcome Registry::retire_entity(const RetireEntityRequest& request) {
   RegistryState& state = impl_->state;
   const RequestDigest digest = digest_retire_request(request);
   Outcome check = prepare_mutation_attempt(state, request.attempt);
+  if (!check.committed()) {
+    return check;
+  }
+  check = prepare_reason(state, request.reason);
   if (!check.committed()) {
     return check;
   }
@@ -1774,6 +1946,10 @@ Outcome Registry::tombstone_entity(const TombstoneEntityRequest& request) {
   RegistryState& state = impl_->state;
   const RequestDigest digest = digest_tombstone_request(request);
   Outcome check = prepare_mutation_attempt(state, request.attempt);
+  if (!check.committed()) {
+    return check;
+  }
+  check = prepare_reason(state, request.reason);
   if (!check.committed()) {
     return check;
   }
@@ -1879,6 +2055,13 @@ Outcome Registry::revalidate_entity(const RevalidateEntityRequest& request) {
   if (!check.committed()) {
     return check;
   }
+  if (request.merge_facts) {
+    check = check_extension(*target, facts);
+    if (!check.committed()) {
+      check.request_digest = digest;
+      return check;
+    }
+  }
   const StableHardwareIdentity candidate_hardware =
       hardware_identity_or_null(request.merge_facts ? [&] {
         std::vector<IdentityFact> merged = target->facts;
@@ -1912,10 +2095,12 @@ Outcome Registry::revalidate_entity(const RevalidateEntityRequest& request) {
   } else {
     next.facts = facts;
   }
+  check = check_record_bounds(state, next);
+  if (!check.committed()) {
+    return check;
+  }
   next.hardware_identity = hardware_identity_or_null(next.facts);
-  const std::optional<EvidenceGeneration> previous_evidence =
-      next.evidence.generation.is_zero() ? std::nullopt : std::optional<EvidenceGeneration>(next.evidence.generation);
-  fill_evidence(next.evidence, request.evidence_class, provenance, state, request.authority, previous_evidence);
+  fill_evidence(next.evidence, request.evidence_class, provenance, state, request.authority, next.evidence.generation);
   next.evidence_generation = next.evidence.generation;
   next.lifecycle = Lifecycle::Current;
   next.status_reason.clear();
@@ -1942,6 +2127,10 @@ Outcome Registry::resolve_conflict(const ResolveConflictRequest& request) {
   RegistryState& state = impl_->state;
   const RequestDigest digest = digest_resolve_conflict_request(request);
   Outcome check = prepare_mutation_attempt(state, request.attempt);
+  if (!check.committed()) {
+    return check;
+  }
+  check = prepare_reason(state, request.reason);
   if (!check.committed()) {
     return check;
   }
@@ -1995,6 +2184,10 @@ Outcome Registry::resolve_conflict(const ResolveConflictRequest& request) {
   next.status_reason = request.reason.empty() ? "conflict resolved" : request.reason;
   if (destination != Lifecycle::Current) {
     next.evidence.valid = false;
+  } else if (!next.evidence.valid) {
+    // The process behind the evidence was fenced while the record was frozen.
+    // The claimant keeps the identity, but not an authority that has lapsed.
+    next.lifecycle = Lifecycle::RevalidationRequired;
   }
   CommitContext context;
   context.reason = reason;
@@ -2086,10 +2279,17 @@ ReconcileResult Registry::reconcile_observation(const ReconcileObservationReques
                            .with_record(*request.resolve_to);
       return result;
     }
-    resolution.match = MatchClass::ExactCanonical;
-    resolution.target = entry->second;
     resolution.candidates = {entry->second->id};
-    resolution.detail = "the caller explicitly attached the observation to an existing record";
+    resolution.conflicting_facts = contradictions(*entry->second, prepared.facts);
+    if (entry->second->entity_class != prepared.entity_class || !resolution.conflicting_facts.empty()) {
+      resolution.match = MatchClass::Conflicting;
+      resolution.target = nullptr;
+      resolution.detail = "the observation contradicts the record it was explicitly attached to";
+    } else {
+      resolution.match = MatchClass::ExactCanonical;
+      resolution.target = entry->second;
+      resolution.detail = "the caller explicitly attached the observation to an existing record";
+    }
   }
 
   result.detail.match = resolution.match;
@@ -2110,6 +2310,12 @@ ReconcileResult Registry::reconcile_observation(const ReconcileObservationReques
       compute_identity_fingerprint(request.entity_class, prepared.derivation_namespace, prepared.facts);
 
   OutcomeCode code = OutcomeCode::Committed;
+  if (resolution.target != nullptr && !result.detail.conflicting_aliases.empty()) {
+    // Registration refuses this observation, whatever its facts prove.
+    resolution.match = MatchClass::Conflicting;
+    resolution.detail = "a unique alias of the observation is bound to a different record";
+    result.detail.match = resolution.match;
+  }
   switch (resolution.match) {
     case MatchClass::NoMatch:
       code = OutcomeCode::NotFound;
@@ -2123,7 +2329,7 @@ ReconcileResult Registry::reconcile_observation(const ReconcileObservationReques
       code = OutcomeCode::ProbableMatch;
       break;
     case MatchClass::Conflicting:
-      code = OutcomeCode::IdentityConflict;
+      code = resolution.target != nullptr ? OutcomeCode::AliasConflict : OutcomeCode::IdentityConflict;
       break;
     case MatchClass::Ambiguous:
       code = OutcomeCode::AmbiguousMatch;

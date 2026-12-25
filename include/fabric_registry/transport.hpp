@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -148,7 +149,9 @@ public:
   void request_stop() noexcept;
   bool stopped() const noexcept { return stop_.load(std::memory_order_acquire); }
 
-  /// Sends one frame. Returns false and fills `error` on failure.
+  /// Sends one frame. Returns false and fills `error` on failure. A peer that
+  /// takes nothing for `heartbeat_timeout` ends the attempt, and a frame that
+  /// could not be sent ends the connection.
   bool send(MessageType type, std::uint64_t request_id, std::span<const std::uint8_t> payload, std::string& error);
 
   /// Receives one frame, waiting at most `wait`. On timeout the status is
@@ -175,6 +178,9 @@ private:
   /// stack so a session thread never needs a large stack.
   std::vector<std::uint8_t> scratch_;
   std::atomic<bool> stop_{false};
+  /// request_stop comes from another thread than close: one must not shut down
+  /// a handle the other has just given back to the operating system.
+  std::mutex handle_mutex_;
 };
 
 /// True when the host string denotes the loopback interface or a wildcard bind

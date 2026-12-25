@@ -51,9 +51,11 @@ public:
   Barrier& operator=(const Barrier&) = delete;
 
   void arrive_and_wait() {
-    const std::size_t arrived = counter_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    // Counted under the lock: a party that arrived first but took the lock after
+    // the last one would otherwise wait for a round that has already ended.
     std::unique_lock<std::mutex> lock(mutex_);
-    if (arrived == parties_) {
+    ++arrived_;
+    if (arrived_ == parties_) {
       ++round_;
       condition_.notify_all();
       return;
@@ -64,7 +66,7 @@ public:
 
 private:
   std::size_t parties_;
-  std::atomic<std::size_t> counter_{0};
+  std::size_t arrived_{0};
   std::mutex mutex_;
   std::condition_variable condition_;
   std::uint64_t round_{0};
@@ -772,6 +774,10 @@ FR_TEST_CASE(concurrency, publisher_loss_and_fencing_race) {
   std::atomic<bool> finished{false};
   std::mutex publisher_mutex;
   std::vector<fr::PublisherId> publisher_ids;
+  // Every worker commits once before the fencing begins, and none is done before
+  // it has begun, however the threads are scheduled.
+  std::atomic<std::size_t> under_way{0};
+  std::atomic<bool> fenced_once{false};
 
   std::vector<std::thread> threads;
   threads.reserve(kWorkers);
@@ -782,6 +788,7 @@ FR_TEST_CASE(concurrency, publisher_loss_and_fencing_race) {
       const fr::PublisherAttachResult attached = registry->attach_publisher(attach);
       workers[slot].outcomes.push_back(attached.outcome);
       if (!attached.outcome.committed()) {
+        ++under_way;
         return;
       }
       {
@@ -798,11 +805,20 @@ FR_TEST_CASE(concurrency, publisher_loss_and_fencing_race) {
             make_registration(*registry, "worker-" + tag, "worker-serial-" + tag, "race/worker-namespace", fr::EvidenceClass::DurableAuthority);
         request.authority = claim;
         workers[slot].outcomes.push_back(registry->register_entity(request));
+        if (step == 0) {
+          ++under_way;
+        }
+        while (step == kRegistrationsPerWorker / 2 && !fenced_once.load()) {
+          std::this_thread::yield();
+        }
       }
     });
   }
 
   std::thread fencer([&] {
+    while (under_way.load() < kWorkers) {
+      std::this_thread::yield();
+    }
     std::size_t rounds = 0;
     while (!finished.load() && rounds < 2000) {
       std::vector<fr::PublisherId> known;
@@ -814,6 +830,7 @@ FR_TEST_CASE(concurrency, publisher_loss_and_fencing_race) {
         std::size_t demoted = 0;
         fencing.outcomes.push_back(registry->fence_publisher(id, fr::FenceReason::Administrative, demoted));
       }
+      fenced_once.store(true);
       ++rounds;
     }
   });

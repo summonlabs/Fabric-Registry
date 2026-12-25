@@ -7,11 +7,12 @@
 #   find_package(FabricRegistry CONFIG REQUIRED)
 #   target_link_libraries(app PRIVATE SummonSoftwareLabs::FabricRegistry)
 #
-# Fabric Registry has no third-party dependencies, so nothing has to be
-# located here. The Windows system libraries the library links (ws2_32,
+# Fabric Registry has no third-party dependencies; only the thread library of
+# the platform has to be located here. The Windows system libraries the library links (ws2_32,
 # iphlpapi, setupapi, ole32) are recorded on the imported target itself.
 
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 
 set(FabricRegistry_VERSION "@PROJECT_VERSION@")
 

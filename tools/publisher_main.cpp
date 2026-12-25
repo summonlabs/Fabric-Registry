@@ -11,6 +11,7 @@
 //           claim supplied on the command line, without attaching. This is how
 //           the multiprocess proof replays traffic from a fenced incarnation.
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -72,6 +74,14 @@ void print_usage() {
             << "  --help                  print this message\n";
 }
 
+/// Reads a whole decimal number. Text that is not one is refused rather than
+/// taken for zero.
+bool parse_number(const std::string& text, long long& out) {
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result result = std::from_chars(text.data(), end, out);
+  return result.ec == std::errc{} && result.ptr == end;
+}
+
 bool parse_options(int argc, char** argv, Options& options, std::string& error) {
   for (int index = 1; index < argc; ++index) {
     const std::string_view argument(argv[index]);
@@ -88,7 +98,10 @@ bool parse_options(int argc, char** argv, Options& options, std::string& error) 
       if (!next(value)) {
         return false;
       }
-      out = std::strtoll(value.c_str(), nullptr, 10);
+      if (!parse_number(value, out) || out < 0) {
+        error = std::string(argument) + " must be a number that is not negative";
+        return false;
+      }
       return true;
     };
     if (argument == "--help" || argument == "-h") {

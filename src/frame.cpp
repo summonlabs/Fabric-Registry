@@ -568,7 +568,12 @@ void write_metadata_entry(ByteWriter& writer, const MetadataEntry& entry) {
 
 bool take_metadata_entry(ByteReader& reader, MetadataEntry& out, std::string_view stage, std::string& error) {
   MetadataEntry entry;
-  if (!take_text(reader, entry.key, stage, error) || !take_text(reader, entry.value, stage, error)) {
+  if (!take_text(reader, entry.key, stage, error)) {
+    return false;
+  }
+  // A metadata value has a bound of its own, above that of identity text.
+  if (!reader.text(entry.value, hard_limits::kMaxMetadataValueBytes)) {
+    error = stage_error(stage, "is out of bounds");
     return false;
   }
   out = std::move(entry);

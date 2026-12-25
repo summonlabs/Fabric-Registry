@@ -174,6 +174,10 @@ bool read_evidence(ByteReader& reader, std::size_t max_string, EvidenceState& ou
 }
 
 bool validate_alias_key(const AliasKey& key, std::string& error) {
+  if (!is_valid_identity_text(key.scope) || !is_valid_identity_text(key.value)) {
+    error = "record contains an alias with invalid text";
+    return false;
+  }
   if (alias_scope(key.alias_namespace) == AliasScope::Informational && key.alias_namespace == AliasNamespace::Unspecified) {
     error = "record contains an alias with an unspecified namespace";
     return false;
@@ -205,6 +209,17 @@ bool validate_alias_key(const AliasKey& key, std::string& error) {
 }
 
 } // namespace
+
+std::size_t internal_text_bound(const RegistryLimits& limits) noexcept {
+  constexpr std::size_t kInternalTextBytes = 256;
+  return limits.max_string_bytes < kInternalTextBytes ? kInternalTextBytes : limits.max_string_bytes;
+}
+
+std::size_t encoded_record_bound(const RegistryLimits& limits) noexcept {
+  constexpr std::size_t kFixedFieldBytes = 512;
+  return limits.max_record_bytes + kFixedFieldBytes + limits.max_facts_per_entity + limits.max_aliases_per_entity +
+         2 * limits.max_string_bytes + internal_text_bound(limits);
+}
 
 void write_record(ByteWriter& writer, const EntityRecord& record) {
   writer.u8(static_cast<std::uint8_t>(record.entity_class));
@@ -493,7 +508,7 @@ bool read_record(ByteReader& reader, const RegistryLimits& limits, EntityRecord&
       !read_optional_canonical_id(reader, record.supersedes, error)) {
     return false;
   }
-  if (!reader.text(record.status_reason, limits.max_string_bytes)) {
+  if (!reader.text(record.status_reason, internal_text_bound(limits))) {
     error = "record status reason is out of bounds";
     return false;
   }
@@ -540,7 +555,7 @@ bool decode_record(std::span<const std::uint8_t> bytes,
                    const RegistryLimits& limits,
                    EntityRecord& out,
                    std::string& error) {
-  if (bytes.size() > limits.max_record_bytes) {
+  if (bytes.size() > encoded_record_bound(limits)) {
     error = "encoded record exceeds the configured record bound";
     return false;
   }

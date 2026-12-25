@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fabric_registry/fabric_registry.hpp"
@@ -603,6 +604,44 @@ FR_TEST_CASE(multiprocess, coordinator_killed_during_persistence) {
                  "a temporary state file was left behind after recovery");
   }
   frtest::remove_directory(directory);
+}
+
+FR_TEST_CASE(multiprocess, a_coordinator_without_persistence_only_reads_its_state) {
+  FR_CHECK_MSG(!coordinator_path().empty(), "the coordinator executable path was not supplied");
+  const std::string directory = temporary_root("read-only");
+  FR_CHECK_MSG(!directory.empty(), "the temporary directory could not be created");
+  const std::filesystem::path state = std::filesystem::path(directory) / "state.bin";
+  FR_CHECK_EQ(fabric_registry::Registry().save(state).code, fabric_registry::OutcomeCode::Committed);
+  std::string before;
+  FR_CHECK(frtest::ChildProcess::read_file(state.string(), before));
+
+  std::string error;
+  std::optional<frtest::ChildProcess> child = frtest::ChildProcess::spawn(
+      coordinator_path(), {"--quiet", "--state", state.string(), "--no-persist", "--run-ms", "50"}, error);
+  FR_CHECK_MSG(child.has_value(), error);
+  const int code = child->wait(error);
+  FR_CHECK_MSG(code == 0, child->output());
+  std::string after;
+  FR_CHECK(frtest::ChildProcess::read_file(state.string(), after));
+  FR_CHECK_MSG(before == after, "a coordinator that was told to keep its state in memory wrote the state file");
+  frtest::remove_directory(directory);
+}
+
+FR_TEST_CASE(multiprocess, programs_refuse_numbers_they_cannot_read) {
+  FR_CHECK_MSG(!coordinator_path().empty(), "the coordinator executable path was not supplied");
+  FR_CHECK_MSG(!publisher_path().empty(), "the publisher executable path was not supplied");
+  const std::pair<std::string, std::vector<std::string>> commands[] = {
+      {coordinator_path(), {"--quiet", "--run-ms", "5x"}},
+      {publisher_path(), {"--mode", "attach", "--coordinator", "127.0.0.1:1", "--count", "many"}},
+      {publisher_path(), {"--mode", "attach", "--coordinator", "127.0.0.1:1", "--hold-ms", "-1"}},
+  };
+  for (const auto& [program, arguments] : commands) {
+    std::string error;
+    std::optional<frtest::ChildProcess> child = frtest::ChildProcess::spawn(program, arguments, error);
+    FR_CHECK_MSG(child.has_value(), error);
+    const int code = child->wait(error);
+    FR_CHECK_MSG(code == 2, arguments.back() + " was accepted: " + child->output());
+  }
 }
 
 FR_TEST_CASE(multiprocess, malformed_and_abrupt_sessions_do_not_break_the_coordinator) {

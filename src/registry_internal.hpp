@@ -14,6 +14,7 @@
 #include <chrono>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -54,6 +55,10 @@ public:
   RegistryLimits limits;
 
   mutable std::shared_mutex mutex;
+
+  /// Orders the writers of durable state. Taken before `mutex` and never while
+  /// holding it: the state that is captured last must also be written last.
+  mutable std::mutex save_mutex;
 
   CoordinatorEpoch epoch{};
   RegistryGeneration generation{};

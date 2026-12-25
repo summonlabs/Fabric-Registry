@@ -818,10 +818,9 @@ void emit_adapter_observation(const HostAdapter& adapter,
       writer.fact(IdentityFactKind::PciAddress, std::string_view(), device->pci_address);
     }
   }
+  // The host name belongs to the host record: a unique alias on every adapter
+  // would let only the first of them be registered.
   writer.alias(AliasNamespace::VendorGuid, adapter.adapter_name);
-  if (!host.host_name.empty()) {
-    writer.alias(AliasNamespace::HostName, host.host_name);
-  }
   // "oper-status" is live state, not identity, and must never enter the
   // registry, so it is deliberately absent from this metadata.
   writer.metadata("if-type", decimal_text(adapter.if_type));

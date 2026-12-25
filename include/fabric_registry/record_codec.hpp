@@ -23,6 +23,16 @@
 
 namespace fabric_registry {
 
+/// Longest text the registry writes itself: status reasons, lineage details and
+/// outcome messages. A caller's own text is bounded by max_string_bytes; what
+/// the registry adds must fit even when that bound is configured very low.
+FABRIC_REGISTRY_API std::size_t internal_text_bound(const RegistryLimits& limits) noexcept;
+
+/// Longest encoding of a record that satisfies `limits`. max_record_bytes bounds
+/// the names, facts, aliases and metadata of a record; the fixed fields, the
+/// provenance and the status text come on top of it.
+FABRIC_REGISTRY_API std::size_t encoded_record_bound(const RegistryLimits& limits) noexcept;
+
 /// Appends the canonical encoding of `record` to `writer`.
 /// Throws nothing; the caller bounds the total size.
 FABRIC_REGISTRY_API void write_record(ByteWriter& writer, const EntityRecord& record);
